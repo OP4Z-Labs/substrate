@@ -4,7 +4,7 @@ All notable changes to the substrate CLI are documented in this file.
 Adheres roughly to [Keep a Changelog](https://keepachangelog.com).
 
 
-## [Unreleased] — accept can no longer corrupt a workflow manifest
+## [3.0.0-beta.8] — 2026-08-09 — accept can no longer corrupt a workflow manifest
 
 beta.7 made the walk able to finish. That turned a latent shape mismatch into a
 live hazard: `accept` became reachable, and for the most common real proposal it
@@ -46,6 +46,19 @@ wrote a malformed step and threw the content away.
 Both guards are mutation-tested in each direction: removing the step validation
 fails 2 cases, and making the missing-anchor path fall back to appending fails 1.
 A guard that refuses everything is worth as little as one that refuses nothing.
+
+### Adopter note
+
+If you emit proposals from your own tooling rather than the bundled classifier,
+check what your emitter puts in `payload`. Anything shaped as prose for the
+workflow body should now be emitted as `add-to-workflow-body`; an
+`add-to-workflow-step` payload without `stepId` and `stepType` will be refused
+instead of silently writing a malformed step.
+
+**Do not start emitting `add-to-workflow-body` before you are on beta.8.**
+`applyProposal` has no `default` arm, so an older install handed the new kind
+returns `undefined` rather than an error, and a walker that reads `.ok` off the
+result will not tell you why.
 
 ## [3.0.0-beta.7] — 2026-08-06 — the proposal walk can finish
 
