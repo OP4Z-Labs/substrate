@@ -43,6 +43,7 @@ import type {
   AddToMemoryProposal,
   AddToRuleProposal,
   AddToStandardsDocProposal,
+  AddToWorkflowBodyProposal,
   AddToWorkflowStepProposal,
   CrossLinkExistingProposal,
   Proposal,
@@ -81,6 +82,8 @@ export function applyProposal(
   switch (proposal.kind) {
     case "add-to-workflow-step":
       return applyAddToWorkflowStep(proposal, options);
+    case "add-to-workflow-body":
+      return applyAddToWorkflowBody(proposal, options);
     case "add-to-memory":
       return applyAddToMemory(proposal, options);
     case "add-to-rule":
@@ -98,6 +101,20 @@ export function applyProposal(
   }
 }
 
+/**
+ * Fields the step applicator actually reads. A proposal carrying none of them
+ * is not an under-specified step — it is a different kind of proposal wearing
+ * this kind's label, and applying it destroys its content.
+ */
+const STEP_APPLICATOR_FIELDS = [
+  "stepType",
+  "stepName",
+  "prompt",
+  "run",
+  "afterStep",
+  "mustConfirm",
+] as const;
+
 function applyAddToWorkflowStep(
   proposal: AddToWorkflowStepProposal,
   options: ApplicatorOptions,
@@ -111,6 +128,48 @@ function applyAddToWorkflowStep(
       message: `workflow manifest not found at ${path}`,
     };
   }
+
+  // ---- runtime validation -------------------------------------------------
+  // `stepId` and `stepType` are REQUIRED by the TypeScript type, and the type
+  // is a lie at this boundary: proposals are parsed from JSON in
+  // `substrate/proposals/pending/*.md` with no schema check, so anything can
+  // arrive. Without these guards a payload missing `stepType` appended
+  // `type: undefined`, and a payload missing `stepId` too appended a literal
+  // `- {}` — an empty step object — to `steps:`. Both wrote a manifest that
+  // still parsed as YAML, so nothing downstream noticed.
+  const payload = (proposal.payload ?? {}) as Partial<
+    AddToWorkflowStepProposal["payload"]
+  > & Record<string, unknown>;
+  const missing = (["stepId", "stepType"] as const).filter(
+    (k) => payload[k] === undefined || payload[k] === "",
+  );
+  if (missing.length > 0) {
+    const keys = Object.keys(payload);
+    const usable = keys.filter(
+      (k) => k === "stepId" || (STEP_APPLICATOR_FIELDS as readonly string[]).includes(k),
+    );
+    // Name the likely intent. A payload with prose and no step fields is
+    // almost always an `add-to-workflow-body` proposal mislabelled, and saying
+    // so is the difference between a fixable error and a mystery.
+    const looksLikeBody =
+      usable.length === 0 &&
+      keys.some((k) => typeof payload[k] === "string" && (payload[k] as string).length > 80);
+    return {
+      ok: false,
+      writes: [],
+      message:
+        `refusing to apply ${proposal.id}: payload is missing ${missing.map((m) => `\`${m}\``).join(", ")}, ` +
+        `which this applicator requires. Applying it would append a malformed step to ` +
+        `${proposal.workflowId}.yaml and DISCARD everything else in the payload — this applicator ` +
+        `reads only ${STEP_APPLICATOR_FIELDS.join(", ")} and stepId. ` +
+        `Payload has ${keys.length} key(s), ${usable.length} of them usable here.` +
+        (looksLikeBody
+          ? ` This looks like prose for the workflow body: re-emit it as \`add-to-workflow-body\`, ` +
+            `whose applicator writes ${proposal.workflowId}.body.md.`
+          : ""),
+    };
+  }
+
   const current = readFileSync(path, "utf8");
   // Key order matches the canonical shape used by the bundled reference
   // workflows (`id → name → type → run/prompt → must-confirm`). The
@@ -147,6 +206,94 @@ function applyAddToWorkflowStep(
     ok: true,
     writes: [{ path, mode: "modify", preview: updated }],
     message: `step "${proposal.payload.stepId}" added to ${proposal.workflowId}.yaml`,
+  };
+}
+
+function applyAddToWorkflowBody(
+  proposal: AddToWorkflowBodyProposal,
+  options: ApplicatorOptions,
+): ApplicatorResult {
+  const root = resolveTargetRoot(options.cwd);
+  const path = join(root, "substrate", "workflows", `${proposal.workflowId}.body.md`);
+  if (!existsSync(path)) {
+    return {
+      ok: false,
+      writes: [],
+      message: `workflow body not found at ${path}`,
+    };
+  }
+  const text = (proposal.payload?.text ?? "").trim();
+  if (text === "") {
+    return {
+      ok: false,
+      writes: [],
+      message: `refusing to apply ${proposal.id}: payload.text is empty, so there is nothing to insert`,
+    };
+  }
+
+  const current = readFileSync(path, "utf8");
+
+  // Idempotency. Re-applying the same guidance is the common failure in a
+  // queue where one idea gets emitted under several ids, and a body that says
+  // the same thing twice is worse than one that says it once.
+  if (current.includes(text)) {
+    return {
+      ok: true,
+      writes: [],
+      message: `already present in ${proposal.workflowId}.body.md — nothing written`,
+      warnings: [
+        `${proposal.id} is a no-op: its text is already in the body. Reject it as superseded.`,
+      ],
+    };
+  }
+
+  const marker =
+    `<!-- substrate-proposal: ${proposal.id}` +
+    (proposal.payload.stepId ? ` (step: ${proposal.payload.stepId})` : "") +
+    ` -->`;
+  const block = `${marker}\n${text}\n`;
+
+  const anchor = proposal.payload.anchor?.trim();
+  let updated: string;
+
+  if (anchor) {
+    const lines = current.split("\n");
+    const at = lines.findIndex((l) => l.includes(anchor));
+    if (at === -1) {
+      // Deliberately NOT falling back to append. Prose meant for one step,
+      // silently landing at the end of the body, is exactly the silent
+      // misplacement this kind exists to prevent — and it would read as a
+      // successful apply.
+      return {
+        ok: false,
+        writes: [],
+        message:
+          `refusing to apply ${proposal.id}: anchor ${JSON.stringify(anchor)} not found in ` +
+          `${proposal.workflowId}.body.md. Not appending at end of file — that would put the ` +
+          `guidance somewhere it was not meant to go and still report success. ` +
+          `Fix the anchor, or drop it to append deliberately.`,
+      };
+    }
+    // Insert after the anchor line and any blank line immediately following it,
+    // so the block lands between paragraphs rather than splitting one.
+    let insertAt = at + 1;
+    if (lines[insertAt] !== undefined && lines[insertAt].trim() === "") insertAt += 1;
+    lines.splice(insertAt, 0, "", block.trimEnd(), "");
+    updated = lines.join("\n");
+  } else {
+    const sep = current.endsWith("\n") ? "\n" : "\n\n";
+    updated = `${current}${sep}${block}`;
+  }
+
+  if (!options.dryRun) {
+    writeFileSync(path, updated, "utf8");
+  }
+  return {
+    ok: true,
+    writes: [{ path, mode: "modify", preview: updated }],
+    message: anchor
+      ? `inserted after ${JSON.stringify(anchor)} in ${proposal.workflowId}.body.md`
+      : `appended to ${proposal.workflowId}.body.md`,
   };
 }
 

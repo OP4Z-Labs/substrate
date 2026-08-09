@@ -27,6 +27,7 @@ import type { DriftKind } from "../../orchestrator/drift-detectors.js";
 
 export type ProposalKind =
   | "add-to-workflow-step"
+  | "add-to-workflow-body"
   | "add-to-memory"
   | "add-to-rule"
   | "add-to-standards-doc"
@@ -69,6 +70,42 @@ export interface AddToWorkflowStepProposal extends ProposalBase {
     afterStep?: string;
     /** Whether the new step should require confirmation. */
     mustConfirm?: boolean;
+  };
+}
+
+/**
+ * Insert prose into a workflow's `.body.md`.
+ *
+ * This exists because `add-to-workflow-step` is the wrong shape for the most
+ * common real proposal. A workflow is a `<id>.yaml` manifest of steps plus an
+ * `<id>.body.md` carrying the guidance an agent executes. The overwhelming
+ * majority of observed drift wants a *sentence in the body* — "run the hook,
+ * not the scan" — not a new step in the manifest.
+ *
+ * Emitters reached for `add-to-workflow-step` anyway, because it was the only
+ * workflow-shaped kind. Its applicator reads only `stepId/stepType/prompt/run`,
+ * so the prose those proposals carried was silently discarded and a malformed
+ * step was appended instead. In one downstream queue, **0 of 344**
+ * `add-to-workflow-step` proposals carried a single field the applicator reads.
+ * This kind is where they belong.
+ */
+export interface AddToWorkflowBodyProposal extends ProposalBase {
+  kind: "add-to-workflow-body";
+  payload: {
+    /** Markdown to insert. */
+    text: string;
+    /**
+     * Insert after the first line containing this substring — typically a
+     * heading or a distinctive sentence. When omitted, the text is appended at
+     * end of file.
+     *
+     * When given and NOT found, the applicator FAILS rather than falling back
+     * to appending. Prose meant for one step, silently landing at the end of
+     * the body, is the failure this whole kind exists to stop.
+     */
+    anchor?: string;
+    /** Advisory: which step the guidance belongs to. Recorded in the marker. */
+    stepId?: string;
   };
 }
 
@@ -161,6 +198,7 @@ export interface CrossLinkExistingProposal extends ProposalBase {
 
 export type Proposal =
   | AddToWorkflowStepProposal
+  | AddToWorkflowBodyProposal
   | AddToMemoryProposal
   | AddToRuleProposal
   | AddToStandardsDocProposal
