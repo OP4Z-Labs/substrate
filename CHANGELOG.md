@@ -4,6 +4,49 @@ All notable changes to the substrate CLI are documented in this file.
 Adheres roughly to [Keep a Changelog](https://keepachangelog.com).
 
 
+## [Unreleased] — accept can no longer corrupt a workflow manifest
+
+beta.7 made the walk able to finish. That turned a latent shape mismatch into a
+live hazard: `accept` became reachable, and for the most common real proposal it
+wrote a malformed step and threw the content away.
+
+### Added
+
+- **`add-to-workflow-body` — a proposal kind for prose.** A workflow is a
+  `<id>.yaml` manifest of steps plus an `<id>.body.md` carrying the guidance an
+  agent executes. Almost all observed drift wants *a sentence in the body*, not a
+  new step in the manifest — but `add-to-workflow-step` was the only
+  workflow-shaped kind, so emitters reached for it anyway. In one downstream
+  queue, **0 of 344** `add-to-workflow-step` proposals carried a single field the
+  step applicator reads; their payloads used 200+ distinct key names. This kind is
+  where they belong.
+
+  Its applicator inserts after a named `anchor`, or appends when none is given.
+  Two deliberate behaviours: it is **idempotent** (re-applying the same text
+  writes nothing and warns that the proposal is superseded), and when an anchor
+  *is* given and *is not* found it **fails** rather than falling back to
+  appending — prose meant for one step, silently landing at end of file, is the
+  failure this kind exists to prevent, and it would report success.
+
+### Fixed
+
+- **`applyAddToWorkflowStep` validates its payload at runtime.** `stepId` and
+  `stepType` are required by the TypeScript type, and the type is a lie at that
+  boundary: proposals are parsed from JSON with no schema check. A payload
+  missing `stepType` appended `type: undefined`; one missing `stepId` too
+  appended a literal `- {}` — an empty step object — and both produced a file
+  that still parsed as YAML, so nothing downstream noticed. The applicator now
+  refuses, names the missing fields and the number of payload keys it cannot
+  use, and points a prose-shaped payload at `add-to-workflow-body`.
+
+  Substrate's own classifier was never affected — it emits a complete payload.
+  The malformed proposals came from third-party emitters, which is exactly the
+  boundary the type could not defend.
+
+Both guards are mutation-tested in each direction: removing the step validation
+fails 2 cases, and making the missing-anchor path fall back to appending fails 1.
+A guard that refuses everything is worth as little as one that refuses nothing.
+
 ## [3.0.0-beta.7] — 2026-08-06 — the proposal walk can finish
 
 beta.6 fixed which files a rule scans. beta.7 fixes something more basic: the

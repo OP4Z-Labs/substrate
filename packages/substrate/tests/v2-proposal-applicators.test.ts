@@ -440,3 +440,250 @@ describe("applyProposal — cross-link-existing", () => {
     expect(raw).toContain("<!-- substrate-cross-link:");
   });
 });
+
+// ---------------------------------------------------------------------------
+// The step applicator's runtime validation, and the body applicator it points
+// mislabelled proposals at.
+//
+// Why these exist: `stepId` and `stepType` are required by the TypeScript type
+// and the type is a lie at this boundary — proposals are parsed from JSON with
+// no schema check. In one downstream queue, 0 of 344 `add-to-workflow-step`
+// proposals carried a single field the applicator reads; every one of them was
+// prose meant for the workflow body. Applying one appended `- {}` to `steps:`
+// and discarded the text.
+// ---------------------------------------------------------------------------
+
+function seedWorkflowBody(md: string): string {
+  const dir = join(tmpRoot, "substrate", "workflows");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, "tackle-task.body.md");
+  writeFileSync(path, md, "utf8");
+  return path;
+}
+
+const MINIMAL_WORKFLOW = `schema_version: v2.0
+id: tackle-task
+name: T
+steps:
+  - id: base-review
+    type: prompt
+`;
+
+describe("applyProposal — add-to-workflow-step rejects payloads it cannot apply", () => {
+  it("refuses a prose payload instead of appending `- {}` to steps", () => {
+    seedWorkflow(MINIMAL_WORKFLOW);
+    const p = sampleProposal({
+      kind: "add-to-workflow-step",
+      // The real shape from the wild: a section pointer and a wall of prose.
+      payload: {
+        section: "base-review",
+        text:
+          "The diff-only secrets check is `detect-secrets-hook`, never " +
+          "`detect-secrets scan`. `scan --baseline <f>` REGENERATES the baseline in " +
+          "place from only the files named on the command line.",
+      },
+    } as unknown as Partial<Proposal>);
+
+    const r = applyProposal(p, { cwd: tmpRoot });
+
+    expect(r.ok).toBe(false);
+    expect(r.writes).toHaveLength(0);
+    expect(r.message).toMatch(/stepId/);
+    expect(r.message).toMatch(/stepType/);
+    expect(r.message).toMatch(/DISCARD/);
+    // It should name the kind the author actually wanted.
+    expect(r.message).toMatch(/add-to-workflow-body/);
+
+    // The manifest is byte-identical — this is the assertion that fails
+    // without the guard.
+    const raw = readFileSync(
+      join(tmpRoot, "substrate", "workflows", "tackle-task.yaml"),
+      "utf8",
+    );
+    expect(raw).toBe(MINIMAL_WORKFLOW);
+    const parsed = parseYaml(raw) as { steps: Array<{ id: string }> };
+    expect(parsed.steps).toHaveLength(1);
+  });
+
+  it("refuses a payload missing only stepType, rather than writing `type: undefined`", () => {
+    seedWorkflow(MINIMAL_WORKFLOW);
+    const p = sampleProposal({
+      kind: "add-to-workflow-step",
+      payload: { stepId: "base-review", prompt: "do the thing" },
+    } as unknown as Partial<Proposal>);
+
+    const r = applyProposal(p, { cwd: tmpRoot });
+
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/stepType/);
+    const raw = readFileSync(
+      join(tmpRoot, "substrate", "workflows", "tackle-task.yaml"),
+      "utf8",
+    );
+    expect(raw).not.toMatch(/type:\s*(undefined|null)/);
+    expect(raw).toBe(MINIMAL_WORKFLOW);
+  });
+
+  // The negative direction. A guard that refuses everything is worth as little
+  // as one that refuses nothing, and only this test can tell them apart.
+  it("still applies a well-formed step", () => {
+    seedWorkflow(MINIMAL_WORKFLOW);
+    const p = sampleProposal({
+      kind: "add-to-workflow-step",
+      payload: { stepId: "verify", stepType: "prompt", prompt: "check it" },
+    } as Partial<Proposal>);
+
+    const r = applyProposal(p, { cwd: tmpRoot });
+
+    expect(r.ok).toBe(true);
+    const parsed = parseYaml(
+      readFileSync(join(tmpRoot, "substrate", "workflows", "tackle-task.yaml"), "utf8"),
+    ) as { steps: Array<{ id: string; type: string }> };
+    expect(parsed.steps.map((s) => s.id)).toEqual(["base-review", "verify"]);
+    expect(parsed.steps[1].type).toBe("prompt");
+  });
+});
+
+describe("applyProposal — add-to-workflow-body", () => {
+  const BODY = `# Tackle task
+
+## base-review
+
+Run the pre-merge gate first.
+
+## commit-gate
+
+Stage by name.
+`;
+
+  it("inserts after the anchor, not at end of file", () => {
+    seedWorkflowBody(BODY);
+    const p = sampleProposal({
+      kind: "add-to-workflow-body",
+      payload: {
+        anchor: "## base-review",
+        stepId: "base-review",
+        text: "Use `detect-secrets-hook`, never `detect-secrets scan`.",
+      },
+    } as Partial<Proposal>);
+
+    const r = applyProposal(p, { cwd: tmpRoot });
+
+    expect(r.ok).toBe(true);
+    const raw = readFileSync(
+      join(tmpRoot, "substrate", "workflows", "tackle-task.body.md"),
+      "utf8",
+    );
+    expect(raw).toContain("detect-secrets-hook");
+    expect(raw).toContain("<!-- substrate-proposal: abc123 (step: base-review) -->");
+    // Landed in the base-review section, above commit-gate.
+    expect(raw.indexOf("detect-secrets-hook")).toBeLessThan(raw.indexOf("## commit-gate"));
+    // Pre-existing content survives.
+    expect(raw).toContain("Run the pre-merge gate first.");
+    expect(raw).toContain("Stage by name.");
+  });
+
+  it("FAILS when the anchor is absent rather than appending", () => {
+    seedWorkflowBody(BODY);
+    const p = sampleProposal({
+      kind: "add-to-workflow-body",
+      payload: { anchor: "## no-such-section", text: "orphan guidance" },
+    } as Partial<Proposal>);
+
+    const r = applyProposal(p, { cwd: tmpRoot });
+
+    expect(r.ok).toBe(false);
+    expect(r.writes).toHaveLength(0);
+    expect(r.message).toMatch(/anchor .* not found/);
+    const raw = readFileSync(
+      join(tmpRoot, "substrate", "workflows", "tackle-task.body.md"),
+      "utf8",
+    );
+    expect(raw).toBe(BODY);
+    expect(raw).not.toContain("orphan guidance");
+  });
+
+  it("appends at end of file when no anchor is given", () => {
+    seedWorkflowBody(BODY);
+    const p = sampleProposal({
+      kind: "add-to-workflow-body",
+      payload: { text: "A closing note." },
+    } as Partial<Proposal>);
+
+    const r = applyProposal(p, { cwd: tmpRoot });
+
+    expect(r.ok).toBe(true);
+    const raw = readFileSync(
+      join(tmpRoot, "substrate", "workflows", "tackle-task.body.md"),
+      "utf8",
+    );
+    expect(raw.startsWith(BODY)).toBe(true);
+    expect(raw.trimEnd().endsWith("A closing note.")).toBe(true);
+  });
+
+  it("is idempotent — re-applying the same text writes nothing", () => {
+    seedWorkflowBody(BODY);
+    const p = sampleProposal({
+      kind: "add-to-workflow-body",
+      payload: { anchor: "## base-review", text: "Use the hook." },
+    } as Partial<Proposal>);
+
+    applyProposal(p, { cwd: tmpRoot });
+    const afterFirst = readFileSync(
+      join(tmpRoot, "substrate", "workflows", "tackle-task.body.md"),
+      "utf8",
+    );
+    const second = applyProposal(p, { cwd: tmpRoot });
+
+    expect(second.ok).toBe(true);
+    expect(second.writes).toHaveLength(0);
+    expect(second.message).toMatch(/already present/);
+    expect(second.warnings?.[0]).toMatch(/superseded/);
+    const afterSecond = readFileSync(
+      join(tmpRoot, "substrate", "workflows", "tackle-task.body.md"),
+      "utf8",
+    );
+    expect(afterSecond).toBe(afterFirst);
+  });
+
+  it("dry-run returns the preview without writing", () => {
+    seedWorkflowBody(BODY);
+    const p = sampleProposal({
+      kind: "add-to-workflow-body",
+      payload: { anchor: "## base-review", text: "Preview only." },
+    } as Partial<Proposal>);
+
+    const r = applyProposal(p, { cwd: tmpRoot, dryRun: true });
+
+    expect(r.ok).toBe(true);
+    expect(r.writes[0].preview).toContain("Preview only.");
+    const raw = readFileSync(
+      join(tmpRoot, "substrate", "workflows", "tackle-task.body.md"),
+      "utf8",
+    );
+    expect(raw).toBe(BODY);
+  });
+
+  it("returns ok=false when the body file is missing, and when text is empty", () => {
+    const missing = applyProposal(
+      sampleProposal({
+        kind: "add-to-workflow-body",
+        payload: { text: "x" },
+      } as Partial<Proposal>),
+      { cwd: tmpRoot },
+    );
+    expect(missing.ok).toBe(false);
+    expect(missing.message).toMatch(/body not found/);
+
+    seedWorkflowBody(BODY);
+    const empty = applyProposal(
+      sampleProposal({
+        kind: "add-to-workflow-body",
+        payload: { text: "   " },
+      } as Partial<Proposal>),
+      { cwd: tmpRoot },
+    );
+    expect(empty.ok).toBe(false);
+    expect(empty.message).toMatch(/empty/);
+  });
+});
