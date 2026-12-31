@@ -29,13 +29,13 @@
     "docs:build": "npm run docs:build --workspace substrate-docs-site"
   },
   "devDependencies": {
-    "@types/node": "^22.19.19",
+    "@types/node": "^22.20.8",
     "@typescript-eslint/eslint-plugin": "^7.18.0",
     "@typescript-eslint/parser": "^7.18.0",
     "eslint": "^8.57.0",
-    "prettier": "^3.3.0",
+    "prettier": "^3.10.3",
     "rimraf": "^5.0.0",
     "typescript": "^6.0.3",
-    "vitest": "^4.1.6"
+    "vitest": "^4.1.12"
   }
 }
